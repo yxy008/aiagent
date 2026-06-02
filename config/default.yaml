@@ -1,0 +1,248 @@
+# =============================================================================
+# Default Configuration — all settings with documented defaults
+# Override with development.yaml, production.yaml, or environment variables
+# =============================================================================
+
+llm:
+  provider: openai                          # openai | anthropic | azure | ollama
+  model: gpt-4o
+  temperature: 0.1
+  max_tokens: 4096
+  timeout_seconds: 60
+  max_retries: 3
+
+# Per-provider configuration
+llm_providers:
+  openai:
+    api_key_env: OPENAI_API_KEY
+    base_url: https://api.openai.com/v1
+  anthropic:
+    api_key_env: ANTHROPIC_API_KEY
+    base_url: https://api.anthropic.com
+  azure:
+    api_key_env: AZURE_OPENAI_API_KEY
+    endpoint_env: AZURE_OPENAI_ENDPOINT
+  ollama:
+    base_url: http://localhost:11434
+    api_key_env: ""                        # Ollama doesn't need an API key
+
+# =============================================================================
+# Agent (ReAct Loop)
+# =============================================================================
+agent:
+  max_iterations: 10
+  loop_timeout_seconds: 120
+  stop_on_duplicate_tool_call: true
+  parallel_tool_execution: true
+
+# =============================================================================
+# Tools
+# =============================================================================
+tools:
+  web_search:
+    enabled: true
+    provider: tavily                       # tavily | brave
+    timeout_ms: 15000
+    max_retries: 2
+    default_num_results: 5
+
+  calculator:
+    enabled: true
+    timeout_ms: 5000
+
+  weather:
+    enabled: true
+    provider: openweathermap
+    timeout_ms: 10000
+    max_retries: 2
+
+  stocks:
+    enabled: true
+    provider: alpha_vantage
+    timeout_ms: 10000
+    max_retries: 2
+
+  browser:
+    enabled: false
+    timeout_ms: 60000
+    max_steps: 20
+    sandbox: docker
+    headless: true
+
+  # ========== Phase 2: 数据库工具（MySQL/PostgreSQL） ==========
+  database:
+    enabled: true
+    backend: mysql                           # mysql | postgresql
+    # MySQL 连接配置
+    mysql_host: "localhost"
+    mysql_port: 3306
+    mysql_user: "root"
+    mysql_password: "123456"
+    mysql_database: "aiagent"
+    # PostgreSQL 连接配置
+    pg_host: "localhost"
+    pg_port: 5432
+    pg_user: "postgres"
+    pg_password: ""
+    pg_database: "aiagent"
+
+  # ========== Phase 2: 企业系统模拟工具 ==========
+  enterprise:
+    enabled: true
+
+  # ========== Phase 2: RAG 知识库 MCP 集成 ==========
+  rag_mcp:
+    enabled: true
+    python_path: "python"                    # Python 解释器路径
+    server_script: ""                        # MCP server 脚本路径（空则自动查找 agent1/rag_system/mcp_server.py）
+    namespace: "rag"                         # MCP 工具命名空间前缀
+
+  # ========== Phase 3a: 日志工具 ==========
+  log:
+    enabled: true
+
+  # ========== Phase 3b: 代码仓库工具 ==========
+  code:
+    enabled: true
+
+  # ========== Phase 3c: 文件工具 ==========
+  file:
+    enabled: true
+
+# =============================================================================
+# Memory
+# =============================================================================
+memory:
+  short_term:
+    store: memory                           # memory | redis
+    max_messages: 50
+    session_ttl_seconds: 3600
+    # Redis-specific settings:
+    redis_url: "redis://localhost:6379/0"
+    redis_prefix: "aiagent:session:"
+
+  context:
+    max_input_tokens: 100000
+    summarization_threshold_tokens: 80000
+    summarization_model: gpt-4o-mini
+
+  long_term:
+    enabled: false
+    store: memory                           # memory | chromadb | milvus
+    embedding_model: text-embedding-3-small
+    # Milvus-specific settings:
+    milvus_host: "localhost"
+    milvus_port: 19530
+    milvus_collection: "aiagent_memories"
+    milvus_dimension: 1536
+
+# =============================================================================
+# Safety Guardrails
+# =============================================================================
+safety:
+  input_guard:
+    enabled: false
+    prompt_injection_check: true
+    pii_scanner: true
+    keyword_blocklist: []
+    action: block                           # block | warn | redact | log_only
+
+  output_guard:
+    enabled: false
+    prompt_leak_check: true
+    toxicity_check: true
+    action: block                           # block | warn | log_only
+
+# =============================================================================
+# API Server
+# =============================================================================
+api:
+  host: "0.0.0.0"
+  port: 8000
+  debug: false
+  cors_origins: ["*"]
+
+# =============================================================================
+# Rate Limiting
+# =============================================================================
+rate_limit:
+  enabled: false
+  requests_per_minute: 60
+  tokens_per_day: 1000000
+  max_concurrent_sessions: 10
+
+# =============================================================================
+# Observability
+# =============================================================================
+observability:
+  log_level: INFO
+  log_format: json                          # json | console
+  metrics:
+    enabled: false
+    port: 9090
+  tracing:
+    enabled: false
+    otel_endpoint: ""
+
+# =============================================================================
+# Sandbox
+# =============================================================================
+sandbox:
+  engine: docker                            # docker | process | none
+  memory_limit_mb: 512
+  cpu_limit: 1.0
+  network: restricted                       # none | restricted | full
+  container_pool_size: 2
+  container_max_uses: 50
+  container_max_age_minutes: 30
+
+# =============================================================================
+# A/B Testing
+# =============================================================================
+ab_testing:
+  enabled: false
+  variants: []
+  traffic_split: {}
+
+# =============================================================================
+# RLHF — Reinforcement Learning from Human Feedback
+# =============================================================================
+rlhf:
+  enabled: true
+
+# =============================================================================
+# Eval — AgentScope Platform Integration
+# =============================================================================
+eval:
+  enabled: false
+  trace_endpoint: "http://localhost:8000/api/v1/sdk/traces"
+  api_key: ""
+  project_id: ""
+  agent_id: ""
+
+# =============================================================================
+# Auth — OAuth2 / OIDC Enterprise SSO
+# =============================================================================
+auth:
+  enabled: false
+  protect_all: false                          # Set true to require auth on all routes
+
+  oidc:
+    enabled: false
+    name: "azure"                             # Provider name (used in /auth/login/{name})
+    client_id: ""
+    client_secret: ""
+    discovery_url: ""                         # e.g. https://login.microsoftonline.com/{tenant}/v2.0/.well-known/openid-configuration
+    redirect_uri: "http://localhost:8000/auth/callback"
+
+  google:
+    enabled: false
+    client_id: ""
+    client_secret: ""
+    redirect_uri: "http://localhost:8000/auth/callback"
+
+  github:
+    enabled: false
+    client_id: ""
+    client_secret: ""
+    redirect_uri: "http://localhost:8000/auth/callback"

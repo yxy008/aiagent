@@ -1,0 +1,25 @@
+# Development overrides
+llm:
+  model: gpt-4o-mini
+
+observability:
+  log_level: DEBUG
+  log_format: console
+
+api:
+  debug: true
+
+tools:
+  web_search:
+    enabled: true
+  calculator:
+    enabled: true
+
+safety:
+  input_guard:
+    enabled: false
+  output_guard:
+    enabled: false
+
+sandbox:
+  engine: process
