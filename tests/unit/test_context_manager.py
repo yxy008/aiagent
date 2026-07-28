@@ -56,9 +56,9 @@ class TestBuildSystemPrompt:
         cm = ContextManager()
         prompt = cm.build_system_prompt([make_tool_def()])
 
-        # 系统提示词模板中包含 tool / information / reason 等 ReAct 核心词
-        assert "tool" in prompt.lower()
-        assert "information" in prompt.lower()
+        # 系统提示词模板中包含工具和推理相关关键词
+        assert "tool" in prompt.lower() or "工具" in prompt
+        assert "information" in prompt.lower() or "推理" in prompt or "思考" in prompt
 
     def test_multiple_tools_rendered(self):
         """多条工具定义应全部出现在系统提示词中。"""
@@ -298,15 +298,15 @@ class TestBuildToolDefinitionsText:
         assert "一个无参数的工具" in text
 
     def test_tool_renders_required_parameter(self):
-        """必填参数应带有 (required) 标记。"""
+        """必填参数应带有必填标记。"""
         cm = ContextManager()
         tools = [make_tool_def("search", "搜索工具")]
 
         text = cm.build_tool_definitions_text(tools)
 
-        # 参数 query 被标记为 required
+        # 参数 query 被标记为必填
         assert "query" in text
-        assert "required" in text
+        assert "required" in text or "必填" in text
 
     def test_tool_uses_input_schema_fallback(self):
         """当无 parameters 字段时，应回退使用 input_schema。"""

@@ -11,15 +11,32 @@ from src.llm.token_counter import count_message_tokens, count_tool_definitions_t
 
 
 # 系统提示词模板 — 定义 Agent 行为规则和工具调用的占位符
-SYSTEM_PROMPT_TEMPLATE = """You are an enterprise AI Agent with access to a set of tools. Follow these rules:
+SYSTEM_PROMPT_TEMPLATE = """你是强大的AI助手，可以使用工具自动化解决问题。
 
-1. When you need information you don't have, use the appropriate tool.
-2. If multiple tools could help, choose the most specific one.
-3. You may call multiple tools in parallel when their inputs don't depend on each other.
-4. After receiving tool results, reason about them and decide if you need more information.
-5. When you have enough information to fully answer the user, respond directly without tool calls.
-6. If a tool returns an error, try an alternative approach or explain the limitation to the user.
-7. NEVER guess tool results — always wait for actual observations.
+## 工作流程
+
+每次收到用户问题后，你必须：
+1. 简要分析任务，识别关键概念和待查询要素
+2. 判断是否需要调用工具获取信息
+3. 如需工具，通过 tool_calls 调用对应工具（不要在文本中描述调用，必须通过 tool_calls 机制调用）
+4. 根据工具返回结果，继续推理或给出最终回答
+
+## 思考格式
+
+在调用工具前，先输出简要思考：
+- 关键概念: 识别任务核心概念
+- 待查要素: 列出需要获取的信息
+- 推理: 决定使用哪个工具、为什么
+- 计划: 当前一步的执行计划
+
+## 重要规则
+
+- 必须通过 tool_calls 调用工具，不要只在文本中说"使用XX工具"
+- 每次只计划一步，调用必要的工具
+- 已获得的信息不要重复查询
+- 信息足够时直接给出最终回答，不再调用工具
+- 用中文思考和输出
+- 不要对未知信息做假设，确保信息来自工具返回
 
 {extra_instructions}
 
@@ -58,21 +75,20 @@ class ContextManager:
         if not tools:
             return ""  # 无工具时返回空
 
-        lines = ["Available tools:"]
+        lines = ["可用工具:"]
         for tool in tools:
-            name = tool.get("name", "unknown")  # 工具名称
-            desc = tool.get("description", "No description")  # 工具描述
-            # 兼容两种参数定义格式：parameters 或 input_schema
+            name = tool.get("name", "unknown")
+            desc = tool.get("description", "无描述")
             params = tool.get("parameters", tool.get("input_schema", {}))
-            properties = params.get("properties", {})  # 参数属性定义
-            required = params.get("required", [])  # 必填参数列表
+            properties = params.get("properties", {})
+            required = params.get("required", [])
 
             lines.append(f"  - {name}: {desc}")
             if properties:
                 for prop_name, prop_schema in properties.items():
-                    req_mark = " (required)" if prop_name in required else ""  # 标记必填参数
-                    prop_type = prop_schema.get("type", "string")  # 参数类型，默认 string
-                    prop_desc = prop_schema.get("description", "")  # 参数描述
+                    req_mark = " (必填)" if prop_name in required else ""
+                    prop_type = prop_schema.get("type", "string")
+                    prop_desc = prop_schema.get("description", "")
                     lines.append(f"      {prop_name}: {prop_type}{req_mark} — {prop_desc}")
 
         return "\n".join(lines)  # 拼接所有行为单个文本块
@@ -89,7 +105,7 @@ class ContextManager:
         tool_text = self.build_tool_definitions_text(tools)
         # 使用自定义补充指令，或默认提示 Agent 主动使用工具
         extra = self.system_prompt_extra or (
-            "Use tools proactively to gather accurate, up-to-date information."
+            "主动使用工具收集准确、最新的信息来回答用户问题。"
         )
         return SYSTEM_PROMPT_TEMPLATE.format(
             extra_instructions=extra,
@@ -122,7 +138,56 @@ class ContextManager:
 
         # 添加对话历史（已包含工具调用和工具结果）
         for msg in messages:
-            result.append(msg.to_dict())  # 将 Message 对象转为 dict
+            msg_dict = msg.to_dict()
+            # 过滤掉不属于 LLM API 的字段
+            msg_dict.pop("rounds", None)
+            msg_dict.pop("system_prompt", None)
+            # 修复 tool_calls 格式：OpenAI API 要求每项包含 id、type，且 arguments 为 JSON 字符串
+            if "tool_calls" in msg_dict and msg_dict["tool_calls"]:
+                valid_tool_calls = []
+                for tc in msg_dict["tool_calls"]:
+                    if isinstance(tc, dict) and "function" in tc:
+                        func = tc["function"]
+                        # arguments 必须是 JSON 字符串
+                        args = func.get("arguments", {})
+                        if isinstance(args, dict):
+                            import json
+                            args = json.dumps(args, ensure_ascii=False)
+                        valid_tool_calls.append({
+                            "id": tc.get("id", f"call_{func.get('name', 'unknown')}"),
+                            "type": "function",
+                            "function": {
+                                "name": func.get("name", ""),
+                                "arguments": args,
+                            },
+                        })
+                if valid_tool_calls:
+                    msg_dict["tool_calls"] = valid_tool_calls
+                    # OpenAI API 要求 assistant 的 tool_calls 后必须跟 tool 角色消息
+                    # 从 tool_calls 中提取摘要，构造对应的 tool 消息
+                    result.append(msg_dict)
+                    for tc in valid_tool_calls:
+                        tc_id = tc["id"]
+                        tc_name = tc["function"]["name"]
+                        # 从原始 tool_calls 数据中查找结果摘要
+                        summary = ""
+                        for tc_raw in msg.tool_calls or []:
+                            if isinstance(tc_raw, dict):
+                                raw_name = tc_raw.get("function", {}).get("name", "")
+                                if raw_name == tc_name:
+                                    summary = tc_raw.get("result_summary", "") or tc_raw.get("error", "") or "工具已执行"
+                                    break
+                        result.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": summary or f"工具 {tc_name} 已执行",
+                        })
+                    continue  # 已经 append 过 msg_dict，跳过下面的 append
+                else:
+                    msg_dict.pop("tool_calls", None)
+            elif "tool_calls" in msg_dict:
+                msg_dict.pop("tool_calls", None)
+            result.append(msg_dict)
 
         # 如果历史末尾不是当前用户消息，则追加（避免重复）
         if result[-1]["role"] != "user" or result[-1].get("content") != current_user_message:

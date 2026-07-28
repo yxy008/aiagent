@@ -118,6 +118,7 @@ class OrchestratorEngine:
         self.total_executions += 1  # 计数器递增
 
         logger.info("orchestrator.starting", goal=goal[:100])
+        print(f"[TRACE][orchestrator] === 多Agent协作启动 === | 目标={goal[:80]}")
 
         # ============================================================
         # 阶段 1：规划 —— SupervisorAgent 将目标分解为 TaskGraph
@@ -142,6 +143,9 @@ class OrchestratorEngine:
             return {"response": f"Failed to create plan: {e}", "error": "plan_error"}
 
         plan_duration = (time.perf_counter() - plan_start) * 1000  # 规划阶段耗时（毫秒）
+        print(f"[TRACE][orchestrator] 阶段1-规划完成 | 任务数={len(task_graph.tasks)} | 耗时={plan_duration:.0f}ms")
+        for t in task_graph.tasks:
+            print(f"[TRACE][orchestrator]   任务 {t.id}: agent={t.assigned_agent} | 依赖={t.dependencies} | 描述={t.description[:60]}")
 
         # --- 验证生成的 TaskGraph ---
         problems = task_graph.validate()
@@ -178,6 +182,12 @@ class OrchestratorEngine:
             results = {}
 
         exec_duration = (time.perf_counter() - exec_start) * 1000  # 执行阶段耗时（毫秒）
+        completed_count = sum(1 for r in results.values() if r.is_success)
+        failed_count = sum(1 for r in results.values() if r.is_failed)
+        print(f"[TRACE][orchestrator] 阶段2-执行完成 | 成功={completed_count} 失败={failed_count} | 耗时={exec_duration:.0f}ms")
+        for tid, r in results.items():
+            status_icon = "OK" if r.is_success else "FAIL"
+            print(f"[TRACE][orchestrator]   结果 {tid}: [{status_icon}] 耗时={r.duration_ms:.0f}ms | 输出长度={len(r.output or '')}")
 
         # ============================================================
         # 阶段 3：综合 —— SupervisorAgent 将所有结果合成为最终答案
@@ -199,6 +209,7 @@ class OrchestratorEngine:
 
         synth_duration = (time.perf_counter() - synth_start) * 1000  # 综合阶段耗时（毫秒）
         total_duration = (time.perf_counter() - start_time) * 1000  # 总耗时（毫秒）
+        print(f"[TRACE][orchestrator] 阶段3-综合完成 | 回答长度={len(response)} | 耗时={synth_duration:.0f}ms | 总耗时={total_duration:.0f}ms")
 
         # --- 统计执行指标 ---
         completed_tasks = sum(1 for r in results.values() if r.is_success)  # 成功完成的任务数

@@ -10,7 +10,7 @@
   与服务器端使用相同的"行协议"。
 
 工作流程：
-  1. connect(): 启动服务器子进程（asyncio.create_subprocess_exec）
+  1. connect(): 启动服务器子进程（subprocess.Popen）
   2. 通过子进程 stdin 发送 JSON-RPC 请求
   3. 从子进程 stdout 读取 JSON-RPC 响应
   4. 子进程 stderr 重定向到日志（便于调试）
@@ -18,14 +18,22 @@
 
 异步响应匹配：
   使用 _pending_requests 字典（request id → Future）来匹配请求和响应。
-  后台任务 _read_responses 持续从 stdout 读取响应并 resolve 对应的 Future。
+  后台线程 _reader_thread 持续从 stdout 读取响应并 resolve 对应的 Future。
+
+注意：
+  Windows 上 asyncio.subprocess 底层调用 loop.subprocess_exec/shell，
+  而 _make_subprocess_transport 在某些 Python 3.13 构建中直接 raise NotImplementedError。
+  因此使用 subprocess.Popen 同步启动子进程，管道读写完全在线程中处理，
+  避免 asyncio 和 Popen 管道之间的 IOCP 冲突。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
+import os
+import subprocess
 import sys
+import threading
 from typing import Any
 
 import structlog
@@ -42,218 +50,229 @@ from src.mcp.client.transports.base import ClientTransport
 logger = structlog.get_logger(__name__)
 
 
+def _start_subprocess(command: str, args: list[str], env: dict[str, str] | None) -> subprocess.Popen[bytes]:
+    """同步启动子进程（在线程中执行，绕过 asyncio.subprocess 的 NotImplementedError）。"""
+    cmd = [command, *args]
+    logger.info("mcp.stdio_client.launching", command=" ".join(cmd))
+
+    sub_env = dict(os.environ)
+    if env:
+        sub_env.update(env)
+
+    popen = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=sub_env,
+        bufsize=0,
+    )
+    return popen
+
+
+class _ReaderThread:
+    """在后台线程中持续读取子进程 stdout，将读取到的消息通过回调发送给主线程。"""
+
+    def __init__(self, popen: subprocess.Popen[bytes], send_callback):
+        self._popen = popen
+        self._send_callback = send_callback
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="mcp-stdio-reader")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        stdout = self._popen.stdout
+        if not stdout:
+            return
+        try:
+            while not self._stop_event.is_set():
+                line = stdout.readline()
+                if not line:
+                    logger.warning("mcp.stdio_client.eof")
+                    break
+                try:
+                    message = JSONRPCMessage.from_json(line)
+                    self._send_callback(message)
+                except Exception as e:
+                    logger.warning("mcp.stdio_client.parse_error", error=str(e))
+        except Exception as e:
+            if not self._stop_event.is_set():
+                logger.error("mcp.stdio_client.read_error", error=str(e))
+
+
+class _StderrThread:
+    """在后台线程中持续读取子进程 stderr 并记录日志。"""
+
+    def __init__(self, popen: subprocess.Popen[bytes]):
+        self._popen = popen
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True, name="mcp-stdio-stderr")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        stderr = self._popen.stderr
+        if not stderr:
+            return
+        try:
+            while not self._stop_event.is_set():
+                line = stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    logger.debug("mcp.server.stderr", text=text)
+        except Exception:
+            pass
+
+
 class StdioClientTransport(ClientTransport):
     """启动 MCP 服务器子进程并通过 stdin/stdout 通信。
 
-    服务器子进程的 stderr 会被记录到日志中用于调试。
+    管道读写通过独立线程处理，避免 asyncio 和 Popen 的 IOCP 冲突。
     """
 
     def __init__(
         self,
-        command: str = sys.executable,  # 要执行的命令（默认当前 Python 解释器）
-        args: list[str] | None = None,  # 命令行参数列表
-        env: dict[str, str] | None = None,  # 环境变量
+        command: str = sys.executable,
+        args: list[str] | None = None,
+        env: dict[str, str] | None = None,
     ):
-        """初始化 stdio 客户端传输层。
-
-        Args:
-            command: 可执行文件路径，默认使用当前 Python 解释器
-            args: 命令行参数列表
-            env: 子进程环境变量字典
-        """
         self.command = command
         self.args = args or []
         self.env = env
 
-        self._process: asyncio.subprocess.Process | None = None  # 服务器子进程
-        self._connected = False  # 连接状态标志
-        # 待处理请求映射：id → Future，用于异步匹配请求与响应
+        self._process: subprocess.Popen[bytes] | None = None
+        self._connected = False
         self._pending_requests: dict[int | str, asyncio.Future[JSONRPCResponse]] = {}
-        self._reader_task: asyncio.Task[Any] | None = None  # 后台读取任务
-        self._request_id = 0  # 请求 ID 计数器
+        self._request_id = 0
+
+        self._stdin_lock = threading.Lock()
+        self._reader_thread: _ReaderThread | None = None
+        self._stderr_thread: _StderrThread | None = None
+
+        # 用于跨线程唤醒主线程事件循环的通道
+        self._wake_event = threading.Event()
+        self._wake_loop: asyncio.AbstractEventLoop | None = None
+
+    def _on_message(self, message: JSONRPCMessage) -> None:
+        """后台线程回调：收到响应后通过 run_coroutine_threadsafe 设置 Future 结果。"""
+        if isinstance(message, JSONRPCResponse):
+            future = self._pending_requests.pop(message.id, None)
+            if future and not future.done():
+                # 确保在主线程中 set_result
+                loop = self._wake_loop
+                if loop and loop.is_running():
+                    asyncio.run_coroutine_threadsafe(self._resolve_future(future, message), loop)
+                else:
+                    # 主线程没在跑事件循环，直接 set（不应该发生，但做防御）
+                    future.set_result(message)
+
+    async def _resolve_future(self, future: asyncio.Future[JSONRPCResponse], result: JSONRPCResponse) -> None:
+        """在事件循环线程中安全地设置 Future 结果。"""
+        if not future.done():
+            future.set_result(result)
 
     async def connect(self) -> None:
-        """启动服务器子进程并建立 stdin/stdout 管道连接。
+        """启动服务器子进程并建立 stdin/stdout 管道连接。"""
+        self._wake_loop = asyncio.get_running_loop()
 
-        创建三个异步管道：
-        - stdin: 向服务器发送请求
-        - stdout: 从服务器接收响应
-        - stderr: 记录服务器日志
-        """
-        cmd = [self.command, *self.args]  # 组装完整的命令行
-        logger.info("mcp.stdio_client.launching", command=" ".join(cmd))
+        loop = asyncio.get_running_loop()
+        self._process = await loop.run_in_executor(None, _start_subprocess, self.command, self.args, self.env)
 
-        # 启动子进程，配置 stdin/stdout/stderr 管道
-        self._process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,  # 写入服务器 stdin
-            stdout=asyncio.subprocess.PIPE,  # 读取服务器 stdout
-            stderr=asyncio.subprocess.PIPE,  # 读取服务器 stderr
-            env=self.env,  # 传递环境变量
-        )
+        await asyncio.sleep(0.3)
+        if self._process.poll() is not None:
+            stderr_output = ""
+            if self._process.stderr:
+                try:
+                    stderr_output = self._process.stderr.read().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+            raise JSONRPCError(
+                -32096,
+                f"MCP 服务器子进程立即退出 (returncode={self._process.returncode})",
+                {"stderr": stderr_output, "command": " ".join([self.command, *self.args])},
+            )
 
         self._connected = True
 
-        # 启动后台任务：持续读取服务器 stdout 中的响应
-        self._reader_task = asyncio.create_task(self._read_responses())
-        # 启动后台任务：记录服务器 stderr 日志
-        asyncio.create_task(self._log_stderr())
-
-    async def _read_responses(self) -> None:
-        """持续从服务器子进程的 stdout 读取 JSON-RPC 响应。
-
-        每读取一行，解析为 JSON-RPC 消息：
-        - 如果是 Response → 根据 id 查找对应的 Future 并 resolve
-        - 其他消息类型 → 当前不处理（Notification 等由 server 发送）
-
-        这个后台任务在整个连接生命周期中持续运行。
-        """
-        if not self._process or not self._process.stdout:
-            return
-
-        while self._connected:
-            try:
-                # 带超时读取一行，允许定期检查连接状态
-                line = await asyncio.wait_for(
-                    self._process.stdout.readline(),
-                    timeout=0.5,
-                )
-            except asyncio.TimeoutError:
-                # 超时只是没有新数据，继续下一轮
-                continue
-
-            if not line:
-                # EOF — 子进程 stdout 已关闭（子进程终止或管道断开）
-                logger.warning("mcp.stdio_client.eof")
-                self._connected = False
-                break
-
-            try:
-                message = JSONRPCMessage.from_json(line)
-            except Exception as e:
-                # 解析失败：记录警告并跳过
-                logger.warning("mcp.stdio_client.parse_error", error=str(e))
-                continue
-
-            # 收到响应：根据 id 匹配到对应请求的 Future
-            if isinstance(message, JSONRPCResponse):
-                future = self._pending_requests.pop(message.id, None)
-                if future and not future.done():  # 防止重复 resolve
-                    future.set_result(message)
-
-    async def _log_stderr(self) -> None:
-        """读取并记录服务器子进程的 stderr 输出。
-
-        将服务器端的日志输出转为客户端日志，
-        使用 debug 级别避免过于冗长。
-        """
-        if not self._process or not self._process.stderr:
-            return
-
-        while self._connected:
-            try:
-                line = await asyncio.wait_for(
-                    self._process.stderr.readline(),
-                    timeout=0.5,
-                )
-            except asyncio.TimeoutError:
-                continue
-
-            if not line:
-                break  # EOF
-
-            text = line.decode("utf-8", errors="replace").strip()
-            if text:  # 跳过空行
-                logger.debug("mcp.server.stderr", text=text)
+        self._reader_thread = _ReaderThread(self._process, self._on_message)
+        self._reader_thread.start()
+        self._stderr_thread = _StderrThread(self._process)
+        self._stderr_thread.start()
 
     async def send_request(self, request: JSONRPCRequest) -> JSONRPCResponse:
-        """发送 JSON-RPC 请求并等待匹配的响应。
-
-        流程：
-          1. 验证连接状态
-          2. 创建 Future 并注册到 _pending_requests
-          3. 通过子进程 stdin 发送请求
-          4. 等待 Future 被 _read_responses 后台任务 resolve
-          5. 超时 30 秒则抛出错误
-
-        Args:
-            request: JSON-RPC 请求对象
-
-        Returns:
-            匹配的 JSON-RPC 响应对象
-
-        Raises:
-            JSONRPCError: 传输未连接或请求超时
-        """
+        """发送 JSON-RPC 请求并等待匹配的响应。"""
         if not self._process or not self._process.stdin or not self._connected:
             raise JSONRPCError(-32098, "Transport not connected")
 
-        # 注册待处理请求的 Future
         future: asyncio.Future[JSONRPCResponse] = asyncio.Future()
         self._pending_requests[request.id] = future
 
-        # 通过子进程 stdin 发送请求
         data = request.to_json()
-        self._process.stdin.write(data)
-        await self._process.stdin.drain()  # 确保数据已发送
+        with self._stdin_lock:
+            self._process.stdin.write(data)
+            self._process.stdin.flush()
 
         try:
-            # 等待响应，最多 30 秒超时
             return await asyncio.wait_for(future, timeout=30.0)
         except asyncio.TimeoutError:
-            # 超时：清理已注册的 Future 并抛出错误
             self._pending_requests.pop(request.id, None)
             raise JSONRPCError(-32095, "Request timed out", {"method": request.method})
 
     async def send_notification(self, notification: JSONRPCNotification) -> None:
-        """发送单向通知（发送即忘）。
-
-        通知不需要等待响应，发送后立即返回。
-
-        Args:
-            notification: JSON-RPC 通知对象
-        """
+        """发送单向通知（发送即忘）。"""
         if not self._process or not self._process.stdin or not self._connected:
-            return  # 静默忽略（通知不需要确认）
+            return
 
         data = notification.to_json()
-        self._process.stdin.write(data)
-        await self._process.stdin.drain()
+        with self._stdin_lock:
+            self._process.stdin.write(data)
+            self._process.stdin.flush()
 
     async def disconnect(self) -> None:
-        """断开连接，终止子进程并清理所有待处理请求。
-
-        清理步骤：
-          1. 设置 _connected = False 停止后台任务
-          2. 取消读取任务
-          3. 关闭子进程 stdin（通知服务器退出）
-          4. 等待子进程退出（最多 5 秒），超时则强制 kill
-          5. 取消所有待处理请求
-        """
+        """断开连接，终止子进程并清理所有待处理请求。"""
         self._connected = False
 
-        # 取消后台读取任务
-        if self._reader_task:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task  # 等待任务被取消
-            except asyncio.CancelledError:
-                pass
+        if self._reader_thread:
+            self._reader_thread.stop()
+            self._reader_thread = None
+        if self._stderr_thread:
+            self._stderr_thread.stop()
+            self._stderr_thread = None
 
         if self._process:
             try:
-                self._process.stdin.close()  # 关闭 stdin 通知子进程退出
+                self._process.stdin.close()
             except Exception:
                 pass
             try:
-                # 等待子进程自行退出，最多 5 秒
-                await asyncio.wait_for(self._process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                # 子进程未在规定时间内退出，强制 kill
-                self._process.kill()
-                await self._process.wait()
+                self._process.wait(timeout=5)
+            except Exception:
+                try:
+                    self._process.kill()
+                except Exception:
+                    pass
+                try:
+                    self._process.wait()
+                except Exception:
+                    pass
 
-        # 取消所有待处理请求（通知调用方连接已断开）
         for future in self._pending_requests.values():
             if not future.done():
                 future.set_exception(JSONRPCError(-32098, "Connection closed"))
@@ -262,20 +281,10 @@ class StdioClientTransport(ClientTransport):
         logger.info("mcp.stdio_client.disconnected")
 
     def is_connected(self) -> bool:
-        """检查连接状态。
-
-        需要同时满足：_connected 标志 + 子进程存在 + 子进程未退出（returncode 为 None）。
-
-        Returns:
-            True 表示连接正常
-        """
-        return self._connected and self._process is not None and self._process.returncode is None
+        """检查连接状态。"""
+        return self._connected and self._process is not None and self._process.poll() is None
 
     def _next_id(self) -> int:
-        """生成下一个请求 ID（客户端内部使用，当前委托给 MCPClient._next_id）。
-
-        Returns:
-            递增的请求 ID
-        """
+        """生成下一个请求 ID。"""
         self._request_id += 1
         return self._request_id

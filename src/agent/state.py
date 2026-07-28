@@ -29,6 +29,8 @@ class Message:
     tool_call_id: str | None = None
     message_id: str | None = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    rounds: list[dict[str, Any]] | None = None  # 按轮次分组的推理过程（持久化到会话历史）
+    system_prompt: str | None = None  # 本轮使用的 System Prompt
 
     def to_dict(self) -> dict[str, Any]:
         """将消息转换为字典格式，用于 LLM API 调用。
@@ -45,6 +47,10 @@ class Message:
             result["tool_call_id"] = self.tool_call_id
         if self.message_id is not None:
             result["message_id"] = self.message_id
+        if self.rounds is not None:
+            result["rounds"] = self.rounds
+        if self.system_prompt is not None:
+            result["system_prompt"] = self.system_prompt
         return result
 
 
@@ -64,6 +70,8 @@ class AgentState:
     final_response: str | None = None  # 最终回复文本，推理尚未完成时为 None
     errors: list[dict[str, Any]] = field(default_factory=list)  # 本轮执行过程中收集到的错误列表
     empty_response_retries: int = 0  # LLM 返回空响应后的重试次数
+    round_llm_contents: dict[int, str] = field(default_factory=dict)  # 每轮推理中 LLM 的推理文本 {轮次: 内容}
+    round_llm_raw_responses: dict[int, dict] = field(default_factory=dict)  # 每轮推理中 LLM 的原始响应 {轮次: raw_response}
 
     def add_user_message(self, content: str) -> None:
         """添加一条用户消息到消息列表。"""
@@ -126,6 +134,65 @@ class AgentState:
             if entry["tool_name"] == name and entry["arguments"] == args:
                 return True
         return False
+
+    def build_rounds(self) -> list[dict[str, Any]]:
+        """按推理轮次分组构建工具调用信息。
+
+        将 tool_call_history 中的记录按 iteration 字段分组，
+        每轮包含 LLM 推理文本、原始响应和该轮的工具调用列表。
+
+        Returns:
+            按轮次分组的列表，每项包含 round/llm_text_content/llm_raw_response/tool_calls。
+        """
+        if not self.tool_call_history and not self.round_llm_contents:
+            return []
+
+        max_round = self.iteration_count
+        rounds: list[dict[str, Any]] = []
+        for r in range(1, max_round + 1):
+            round_tool_calls = [
+                {
+                    "tool": entry["tool_name"],
+                    "arguments": entry["arguments"],
+                    "result_summary": entry.get("result_summary"),
+                    "error": entry.get("error"),
+                    "duration_ms": entry.get("duration_ms", 0),
+                    "iteration": entry.get("iteration", 0),
+                }
+                for entry in self.tool_call_history
+                if entry.get("iteration") == r
+            ]
+            rounds.append({
+                "round": r,
+                "llm_text_content": self.round_llm_contents.get(r, ""),
+                "llm_raw_response": self.round_llm_raw_responses.get(r),
+                "tool_calls": round_tool_calls,
+            })
+        return rounds
+
+    def build_messages_context(self) -> list[dict[str, Any]]:
+        """构建完整对话消息上下文，用于前端展示发送给 LLM 的完整消息列表。
+
+        Returns:
+            消息上下文列表，每项包含 index/role/content/tool_calls(如有)。
+        """
+        context: list[dict[str, Any]] = []
+        for i, msg in enumerate(self.messages):
+            entry: dict[str, Any] = {
+                "index": i,
+                "role": msg.role,
+                "content": msg.content or "",
+            }
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "tool_name": tc.get("function", {}).get("name", tc.get("name", "")),
+                        "arguments": tc.get("function", {}).get("arguments", tc.get("arguments", {})),
+                    }
+                    for tc in msg.tool_calls
+                ]
+            context.append(entry)
+        return context
 
 
 @dataclass

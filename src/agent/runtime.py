@@ -191,6 +191,7 @@ class AgentRuntime:
         )
 
         logger.info("agent.runtime_ready", tools=self.tool_registry.tool_count)  # 记录启动完成
+        print(f"[TRACE][runtime] AgentRuntime 初始化完成 | LLM={self.settings.llm_provider}/{self.settings.llm_model} | 工具数={self.tool_registry.tool_count}")
 
     def _init_infrastructure(self) -> None:
         """根据配置初始化可插拔的基础设施后端。
@@ -624,7 +625,8 @@ class AgentRuntime:
             - errors: 错误列表
         """
         # 获取或创建会话（传入 session_id 则获取已有会话，否则新建）
-        session = self.session_store.get_or_create(session_id)
+        session = await self.session_store.aget_or_create(session_id)
+        print(f"[TRACE][runtime] chat() 入口 | 用户消息={user_message[:80]} | session_id={session.session_id}")
 
         if self.guard_pipeline:
             input_result = await self.guard_pipeline.check_input(user_message)
@@ -647,6 +649,7 @@ class AgentRuntime:
 
         # 执行 ReAct 推理循环
         result = await self.react_loop.run(user_message, session)
+        print(f"[TRACE][runtime] chat() ReAct完成 | 迭代={result.get('iterations',0)} | 工具调用={len(result.get('tool_calls',[]))} | 回答长度={len(result.get('response',''))}")
 
         if self.guard_pipeline and result.get("response"):
             output_result = await self.guard_pipeline.check_output(result["response"])
@@ -657,7 +660,7 @@ class AgentRuntime:
             elif output_result.sanitized:
                 result["response"] = output_result.sanitized
 
-        self.session_store.save(session)
+        await self.session_store.asave(session)
 
         # ===== 自动捕获上下文用于 RLHF 反馈 =====
         message_id = ""
@@ -679,7 +682,7 @@ class AgentRuntime:
                 if msg.role == "assistant" and msg.message_id is None:
                     msg.message_id = message_id
                     break
-            self.session_store.save(session)
+            await self.session_store.asave(session)
 
         # 将 session_id 和 message_id 附加到结果中
         result["session_id"] = session.session_id
@@ -833,7 +836,7 @@ class AgentRuntime:
             # 无图片时回退到纯文本聊天模式
             return await self.chat(text, session_id)
 
-        session = self.session_store.get_or_create(session_id)
+        session = await self.session_store.aget_or_create(session_id)
         provider = self.settings.llm_provider  # 获取 LLM 提供者类型（不同提供者图片处理方式不同）
 
         # 构建包含图片的多模态消息格式
@@ -852,7 +855,7 @@ class AgentRuntime:
         # 执行 ReAct 循环（注意：当前仍使用纯文本 run 方法，多模态消息构建在上层处理）
         result = await self.react_loop.run(text, session)
 
-        self.session_store.save(session)
+        await self.session_store.asave(session)
         result["session_id"] = session.session_id
         return result
 

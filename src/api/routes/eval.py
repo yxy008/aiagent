@@ -8,13 +8,17 @@
   GET  /api/v1/eval/feedback/{id}    - 获取反馈详情
   GET  /api/v1/eval/feedback/stats   - 获取反馈统计
   GET  /api/v1/eval/feedback/list    - 列出反馈记录
+  POST /eval/chat                    - 评估对话（轻量级 Agent 调用）
+  GET  /eval/health                  - 评估服务健康检查
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+import time
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from src.agent.runtime import AgentRuntime
 from src.rlhf.collector import FeedbackCollector
 from src.rlhf.types import Rating, RatingType
 from src.rlhf.stores.memory_store import InMemoryRLHFStore
@@ -157,3 +161,107 @@ async def list_feedback(
         offset=offset,
     )
     return [f.to_dict() for f in results]
+
+
+# ==================== 评估对话端点（S004 MCP 契约） ====================
+
+async def _get_agent(request: Request) -> AgentRuntime:
+    """从应用状态获取 AgentRuntime 实例（依赖注入）。"""
+    return request.app.state.agent
+
+
+class EvalChatRequest(BaseModel):
+    """评估对话请求模型。
+
+    Attributes:
+        input: 用户输入文本。
+    """
+    input: str
+
+
+class EvalChatResponse(BaseModel):
+    """评估对话响应模型。
+
+    Attributes:
+        output: Agent 回答文本。
+        trace_id: 请求追踪 ID（对应 X-Request-ID）。
+        duration_ms: 总耗时（毫秒）。
+    """
+    output: str
+    trace_id: str
+    duration_ms: int
+
+
+class EvalHealthResponse(BaseModel):
+    """评估服务健康检查响应模型。
+
+    Attributes:
+        model: 当前 LLM 模型名称。
+        provider: LLM 提供者类型。
+        tools_count: 已注册工具数量。
+    """
+    model: str
+    provider: str
+    tools_count: int
+
+
+@router.post("/chat", response_model=EvalChatResponse, summary="评估对话")
+async def eval_chat(
+    body: EvalChatRequest,
+    request: Request,
+    agent: AgentRuntime = Depends(_get_agent),
+) -> EvalChatResponse:
+    """评估用对话端点 —— 轻量级 Agent 调用。
+
+    与 /agent/chat 的区别：
+    - 不携带会话上下文（每次独立调用）
+    - 返回简化字段（output/trace_id/duration_ms）
+    - 主要用于回归测试和基准评估
+
+    Args:
+        body: 请求体，包含 input 字段
+        request: FastAPI 请求对象（用于提取 trace_id）
+        agent: Agent 运行时实例（依赖注入）
+
+    Returns:
+        EvalChatResponse: 包含输出文本、追踪 ID 和耗时
+    """
+    trace_id = getattr(request.state, "request_id", "")
+    start_time = time.monotonic()
+
+    try:
+        result = await agent.chat(body.input, session_id=None)
+    except Exception as e:
+        logger.error("eval.chat_failed", error=str(e), trace_id=trace_id)
+        raise HTTPException(status_code=500, detail=f"Agent error: {e}")
+
+    duration_ms = int((time.monotonic() - start_time) * 1000)
+    return EvalChatResponse(
+        output=result.get("response", ""),
+        trace_id=trace_id,
+        duration_ms=duration_ms,
+    )
+
+
+@router.get("/health", response_model=EvalHealthResponse, summary="评估服务健康检查")
+async def eval_health(
+    agent: AgentRuntime = Depends(_get_agent),
+) -> EvalHealthResponse:
+    """评估服务健康检查端点。
+
+    返回当前 LLM 模型、提供者和已注册工具数量，
+    用于评估前的环境自检。
+
+    Args:
+        agent: Agent 运行时实例（依赖注入）
+
+    Returns:
+        EvalHealthResponse: 模型/提供者/工具数量
+    """
+    settings = agent.settings
+    tools_count = agent.tool_registry.tool_count
+    return EvalHealthResponse(
+        model=settings.llm_model,
+        provider=settings.llm_provider,
+        tools_count=tools_count,
+    )

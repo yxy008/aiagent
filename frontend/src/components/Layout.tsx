@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { Layout, Menu, Button, Typography, Avatar, Badge, Tag, Divider, message, theme } from 'antd'
-import { getSessions, deleteSession, getAdminHealth } from '../utils/api'
+import { getSessions, deleteSession, updateSessionTitle, getAdminHealth } from '../utils/api'
 import { useChatStore } from '../utils/store'
 import {
   MessageOutlined,
@@ -14,6 +14,7 @@ import {
   DeleteOutlined,
   PlusOutlined,
   EyeOutlined,
+  EditOutlined,
 } from '@ant-design/icons'
 
 const { Sider, Content, Header } = Layout
@@ -44,6 +45,9 @@ export default function MainLayout() {
   const [apiConnected, setApiConnected] = useState(false)
   const { token: themeToken } = useToken()
   const clearMessages = useChatStore((s) => s.clearMessages)
+  // 重命名相关状态
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingTitle, setEditingTitle] = useState('')
 
   const selectedKey = '/' + location.pathname.split('/')[1]
 
@@ -175,7 +179,11 @@ export default function MainLayout() {
                 {sessions.map((session) => (
                   <div
                     key={session.session_id}
-                    onClick={() => navigate(`/chat?session_id=${session.session_id}`)}
+                    onClick={() => {
+                      if (editingId !== session.session_id) {
+                        navigate(`/chat?session_id=${session.session_id}`)
+                      }
+                    }}
                     style={{
                       padding: '6px 8px',
                       borderRadius: 6,
@@ -198,13 +206,60 @@ export default function MainLayout() {
                       (e.currentTarget as HTMLDivElement).style.background = 'transparent'
                     }}
                   >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>
-                      {session.title || '未命名对话'}
+                    {editingId === session.session_id ? (
+                      <input
+                        autoFocus
+                        value={editingTitle}
+                        onChange={(e) => setEditingTitle(e.target.value)}
+                        onBlur={async () => {
+                          if (editingTitle.trim() && editingTitle.trim() !== (session.title || '未命名对话')) {
+                            try {
+                              await updateSessionTitle(session.session_id, editingTitle.trim())
+                              setSessions((prev) =>
+                                prev.map((s) =>
+                                  s.session_id === session.session_id ? { ...s, title: editingTitle.trim() } : s
+                                )
+                              )
+                            } catch { /* 忽略重命名失败 */ }
+                          }
+                          setEditingId(null)
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                          if (e.key === 'Escape') { setEditingId(null) }
+                        }}
+                        style={{
+                          flex: 1,
+                          background: 'rgba(255,255,255,0.15)',
+                          border: '1px solid rgba(255,255,255,0.3)',
+                          borderRadius: 4,
+                          color: '#fff',
+                          fontSize: 12,
+                          padding: '2px 6px',
+                          outline: 'none',
+                        }}
+                      />
+                    ) : (
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>
+                        {session.title || '未命名对话'}
+                      </span>
+                    )}
+                    <span style={{ display: 'flex', gap: 4, marginLeft: 8, flexShrink: 0 }}>
+                      {editingId !== session.session_id && (
+                        <EditOutlined
+                          style={{ color: 'rgba(255,255,255,0.4)', fontSize: 11 }}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setEditingId(session.session_id)
+                            setEditingTitle(session.title || '未命名对话')
+                          }}
+                        />
+                      )}
+                      <DeleteOutlined
+                        style={{ color: 'rgba(255,255,255,0.4)', fontSize: 11 }}
+                        onClick={(e) => handleDeleteSession(e, session.session_id)}
+                      />
                     </span>
-                    <DeleteOutlined
-                      style={{ color: 'rgba(255,255,255,0.4)', marginLeft: 8, flexShrink: 0 }}
-                      onClick={(e) => handleDeleteSession(e, session.session_id)}
-                    />
                   </div>
                 ))}
               </div>

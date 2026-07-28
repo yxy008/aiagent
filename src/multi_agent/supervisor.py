@@ -58,6 +58,7 @@ class SupervisorAgent:
 
         # 构建规划提示词，告诉 LLM 如何分解目标
         planning_prompt = self._build_planning_prompt(goal, available_agents)
+        print(f"[TRACE][supervisor] plan() 开始规划 | 目标={goal[:80]} | 可用专家={available_agents}")
 
         try:
             # 调用 LLM 进行任务规划
@@ -70,6 +71,7 @@ class SupervisorAgent:
             # 将 LLM 返回的 JSON 解析为 TaskGraph
             task_graph = self._parse_plan(response.content, goal)
             logger.info("supervisor.plan_created", goal=goal[:80], tasks=len(task_graph.tasks))
+            print(f"[TRACE][supervisor] plan() 规划完成 | 任务数={len(task_graph.tasks)}")
             return task_graph
 
         except Exception as e:
@@ -93,20 +95,8 @@ class SupervisorAgent:
         graph: TaskGraph,
         results: dict[str, TaskResult],
     ) -> str:
-        """综合所有任务结果生成连贯的最终回答。
-
-        将所有 Specialist 的输出整理成结构化摘要，然后调用 LLM
-        将其合成为一份全面的分析报告。如果 LLM 合成失败，降级为
-        直接拼接原始结果。
-
-        参数：
-            goal:    用户的原始目标
-            graph:   已执行的任务 DAG 图（用于了解任务结构）
-            results: 任务 ID → TaskResult 的结果字典
-
-        返回：
-            综合后的自然语言回答
-        """
+        """综合所有任务结果生成连贯的最终回答。"""
+        print(f"[TRACE][supervisor] synthesize() 开始综合 | 目标={goal[:60]} | 任务结果数={len(results)}")
         # --- 阶段 1：构建所有任务结果的结构化摘要 ---
         findings_parts = ["Task execution results:\n"]  # 摘要片段列表
         for task in graph.tasks:

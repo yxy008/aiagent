@@ -35,6 +35,15 @@ def parse_openai_response(response: Any) -> LLMResponse:
         LLMResponse: 归一化后的响应对象
     """
     if not response or not getattr(response, "choices", None):
+        # 记录原始响应内容，便于排查 API 代理问题
+        import structlog
+        logger = structlog.get_logger()
+        raw_info = ""
+        try:
+            raw_info = str(response)[:500] if response else "None"
+        except Exception:
+            raw_info = "<无法序列化>"
+        logger.error("llm.empty_choices", raw_response=raw_info)
         return LLMResponse(
             content=None,
             tool_calls=[],

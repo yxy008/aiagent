@@ -39,7 +39,7 @@ const featureCards = [
 export default function ChatPage() {
   const {
     messages, isLoading, error, sessionId,
-    addMessage, setLoading, setError, setSessionId, clearMessages, updateLastAssistant,
+    addMessage, setLoading, setError, setSessionId, clearMessages, updateLastAssistant, updateAssistantMeta,
   } = useChatStore()
   const bottomRef = useRef<HTMLDivElement>(null)
   const [searchParams, setSearchParams] = useSearchParams()
@@ -70,6 +70,25 @@ export default function ChatPage() {
               duration_ms: tc.duration_ms,
             }))
           }
+
+          // 优先使用持久化的 rounds 数据，否则从 toolCalls 重建
+          let rounds: any[] | undefined
+          if (msg.rounds && Array.isArray(msg.rounds) && msg.rounds.length > 0) {
+            rounds = msg.rounds
+          } else if (toolCalls && toolCalls.length > 0) {
+            const roundMap = new Map<number, any[]>()
+            toolCalls.forEach((tc: any) => {
+              const r = tc.iteration || 1
+              if (!roundMap.has(r)) roundMap.set(r, [])
+              roundMap.get(r)!.push(tc)
+            })
+            rounds = Array.from(roundMap.entries()).map(([round, tcs]) => ({
+              round,
+              llmTextContent: '',
+              toolCalls: tcs,
+            }))
+          }
+
           addMessage({
             id: msg.id || crypto.randomUUID(),
             role: msg.role === 'system' ? 'assistant' : msg.role,
@@ -77,6 +96,8 @@ export default function ChatPage() {
             timestamp: msg.timestamp || new Date().toISOString(),
             toolCalls,
             messageId: msg.message_id,
+            rounds,
+            systemPrompt: msg.system_prompt,
           })
         })
         setSessionId(sid)
@@ -106,6 +127,8 @@ export default function ChatPage() {
       return
     }
     if (currentSessionId) {
+      // 强制重置 ref，确保每次 URL 变化都能重新加载
+      loadedSessionRef.current = null
       loadSessionHistory(currentSessionId)
     } else if (loadedSessionRef.current !== null) {
       loadedSessionRef.current = null
@@ -167,6 +190,13 @@ export default function ChatPage() {
               const decoder = new TextDecoder()
               let buffer = ''
               let finalResult: any = { response: '', tool_calls: [], iterations: 0, message_id: '' }
+              let currentToolCalls: any[] = []
+              let currentEventType = ''
+              let currentRound = 0
+              let currentRounds: any[] = []
+              let systemPrompt = ''
+              let messagesContext: any[] = []
+              let finalPromptType = ''
 
               const processChunk = async () => {
                 try {
@@ -178,22 +208,105 @@ export default function ChatPage() {
                     buffer = lines.pop() || ''
 
                     for (const line of lines) {
-                      if (line.startsWith('event: ')) continue
+                      if (line.startsWith('event: ')) {
+                        currentEventType = line.slice(7).trim()
+                        continue
+                      }
                       if (line.startsWith('data: ')) {
                         try {
                           const data = JSON.parse(line.slice(6))
-                          if (data.response) {
-                            finalResult.response = data.response
-                            updateLastAssistant(data.response, undefined, undefined)
+                          if (currentEventType === 'start') {
+                            if (data.session_id) finalResult.session_id = data.session_id
+                          } else if (currentEventType === 'system_prompt') {
+                            systemPrompt = data.prompt || ''
+                            updateAssistantMeta({ systemPrompt })
+                          } else if (currentEventType === 'round_start') {
+                            currentRound = data.round || 0
+                            currentRounds.push({
+                              round: currentRound,
+                              llmTextContent: '',
+                              llmRawResponse: undefined,
+                              toolCalls: [],
+                            })
+                          } else if (currentEventType === 'llm_response') {
+                            const rIdx = currentRounds.findIndex((r: any) => r.round === data.round)
+                            if (rIdx >= 0) {
+                              currentRounds[rIdx].llmTextContent = data.content || ''
+                              currentRounds[rIdx].llmRawResponse = data.raw_response
+                            }
+                            updateAssistantMeta({ rounds: [...currentRounds] })
+                          } else if (currentEventType === 'tool_call') {
+                            currentToolCalls.push({
+                              tool: data.name,
+                              arguments: data.arguments,
+                            })
+                            const rIdx2 = currentRounds.findIndex((r: any) => r.round === currentRound)
+                            if (rIdx2 >= 0) {
+                              currentRounds[rIdx2].toolCalls.push({
+                                tool: data.name,
+                                arguments: typeof data.arguments === 'string' ? JSON.parse(data.arguments || '{}') : data.arguments,
+                              })
+                            }
+                            updateLastAssistant('', currentToolCalls.length > 0 ? currentToolCalls : undefined, undefined)
+                            updateAssistantMeta({ rounds: [...currentRounds] })
+                          } else if (currentEventType === 'tool_result') {
+                            const idx = currentToolCalls.findIndex((tc: any) => tc.tool === data.name)
+                            if (idx >= 0) {
+                              currentToolCalls[idx] = {
+                                ...currentToolCalls[idx],
+                                result_summary: data.summary,
+                                error: data.status === 'error' ? data.summary : undefined,
+                              }
+                            }
+                            const rIdx3 = currentRounds.findIndex((r: any) => r.round === currentRound)
+                            if (rIdx3 >= 0) {
+                              const tcIdx = currentRounds[rIdx3].toolCalls.findIndex((tc: any) => tc.tool === data.name)
+                              if (tcIdx >= 0) {
+                                currentRounds[rIdx3].toolCalls[tcIdx] = {
+                                  ...currentRounds[rIdx3].toolCalls[tcIdx],
+                                  result_summary: data.summary,
+                                  error: data.status === 'error' ? data.summary : undefined,
+                                }
+                              }
+                            }
+                            updateLastAssistant('', currentToolCalls.length > 0 ? currentToolCalls : undefined, undefined)
+                            updateAssistantMeta({ rounds: [...currentRounds] })
+                          } else if (currentEventType === 'messages_context') {
+                            messagesContext = data.messages || []
+                            finalPromptType = data.final_prompt_type || ''
+                            updateAssistantMeta({ messagesContext, finalPromptType, forcePrompt: data.force_prompt || undefined })
+                          } else if (currentEventType === 'done') {
+                            finalResult.response = data.response || ''
+                            finalResult.message_id = data.message_id || ''
+                            finalResult.iterations = data.iterations || 0
+                            finalResult.session_id = finalResult.session_id || data.session_id
+                            finalResult.tool_calls = currentToolCalls.length > 0 ? currentToolCalls : []
+                            if (data.rounds) {
+                              currentRounds = data.rounds.map((r: any) => ({
+                                round: r.round,
+                                llmTextContent: r.llm_text_content || r.llmTextContent || '',
+                                llmRawResponse: r.llm_raw_response || r.llmRawResponse,
+                                toolCalls: (r.tool_calls || r.toolCalls || []).map((tc: any) => ({
+                                  tool: tc.tool,
+                                  arguments: tc.arguments,
+                                  result_summary: tc.result_summary,
+                                  error: tc.error,
+                                })),
+                              }))
+                            }
+                            if (data.system_prompt) systemPrompt = data.system_prompt
+                            if (data.final_prompt_type) finalPromptType = data.final_prompt_type
+                          } else if (currentEventType === 'error') {
+                            finalResult.response = data.message || 'SSE error'
                           }
-                          if (data.session_id) finalResult.session_id = data.session_id
-                          if (data.message_id) finalResult.message_id = data.message_id
-                          if (data.iterations) finalResult.iterations = data.iterations
-                          if (data.tool_calls) finalResult.tool_calls = data.tool_calls
                         } catch {}
                       }
                     }
                   }
+                  finalResult.system_prompt = systemPrompt
+                  finalResult.rounds = currentRounds
+                  finalResult.messages_context = messagesContext
+                  finalResult.final_prompt_type = finalPromptType
                   resolve(finalResult)
                 } catch (e) {
                   reject(e)
@@ -224,7 +337,7 @@ export default function ChatPage() {
 
       updateLastAssistant(
         result.response,
-        result.tool_calls?.map((tc) => ({
+        result.tool_calls?.map((tc: any) => ({
           tool: tc.tool,
           arguments: tc.arguments,
           result_summary: tc.result_summary,
@@ -234,6 +347,29 @@ export default function ChatPage() {
         })),
         result.message_id,
       )
+      updateAssistantMeta({
+        systemPrompt: result.system_prompt || undefined,
+        rounds: (result.rounds || []).map((r: any) => ({
+          round: r.round,
+          llmTextContent: r.llm_text_content || r.llmTextContent || '',
+          llmRawResponse: r.llm_raw_response || r.llmRawResponse,
+          toolCalls: (r.tool_calls || r.toolCalls || []).map((tc: any) => ({
+            tool: tc.tool,
+            arguments: tc.arguments,
+            result_summary: tc.result_summary,
+            error: tc.error,
+            iteration: tc.iteration,
+            duration_ms: tc.duration_ms,
+          })),
+        })),
+        messagesContext: (result.messages_context || []).map((m: any) => ({
+          index: m.index,
+          role: m.role,
+          content: m.content,
+          toolCalls: m.tool_calls || m.toolCalls,
+        })),
+        finalPromptType: result.final_prompt_type || undefined,
+      })
     } catch (e: any) {
       const errMsg = e?.response?.data?.detail || e?.message || 'Request failed'
       setError(errMsg)

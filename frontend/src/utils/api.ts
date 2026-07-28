@@ -35,6 +35,10 @@ export interface ChatResult {
   tool_calls: ToolCall[]
   tokens: Record<string, number>
   errors: Record<string, unknown>[]
+  system_prompt?: string
+  rounds?: { round: number; llm_text_content: string; llm_raw_response?: object; tool_calls: ToolCall[] }[]
+  messages_context?: { index: number; role: string; content: string; tool_calls?: { tool_name: string; arguments: object }[] }[]
+  final_prompt_type?: string
 }
 
 export interface ToolCall {
@@ -92,6 +96,11 @@ export async function getFeedbackStats() {
 
 export async function deleteSession(sessionId: string) {
   await api.delete(`/sessions/${sessionId}`)
+}
+
+export async function updateSessionTitle(sessionId: string, title: string) {
+  const { data } = await api.put(`/sessions/${sessionId}`, { title })
+  return data
 }
 
 export async function getTools() {

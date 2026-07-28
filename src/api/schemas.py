@@ -78,6 +78,14 @@ class ChatResponse(BaseModel):
     errors: list[dict[str, Any]] = Field(default_factory=list)
     # 消息唯一标识，用于 RLHF 反馈评分关联
     message_id: str = ""
+    # 完整 System Prompt
+    system_prompt: str | None = Field(None, description="Full system prompt sent to LLM")
+    # 按轮次分组的推理过程
+    rounds: list[dict[str, Any]] | None = Field(None, description="Per-round reasoning details")
+    # 完整对话消息上下文
+    messages_context: list[dict[str, Any]] | None = Field(None, description="Full messages context sent to LLM")
+    # 最终回答生成方式说明
+    final_prompt_type: str | None = Field(None, description="How the final answer was generated")
 
 
 class SessionSummary(BaseModel):

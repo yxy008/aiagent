@@ -1,8 +1,9 @@
-"""会话管理端点 —— 提供会话的列表、详情查看和删除功能。
+"""会话管理端点 —— 提供会话的列表、详情查看、重命名和删除功能。
 
 端点列表：
 - GET /sessions: 列出所有会话摘要
 - GET /sessions/{session_id}: 获取指定会话的完整详情
+- PUT /sessions/{session_id}: 更新会话标题
 - DELETE /sessions/{session_id}: 删除指定会话
 """
 
@@ -11,6 +12,7 @@
 # HTTPException: HTTP 异常类
 # Request: 请求对象
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 
 # AgentRuntime: Agent 运行时实例
 from src.agent.runtime import AgentRuntime
@@ -117,3 +119,31 @@ async def delete_session(session_id: str, agent: AgentRuntime = Depends(get_agen
         raise HTTPException(status_code=404, detail="Session not found")
     # 返回删除确认
     return {"status": "deleted", "session_id": session_id}
+
+
+class UpdateSessionRequest(BaseModel):
+    """更新会话请求模型。"""
+    title: str
+
+
+@router.put("/{session_id}")
+async def update_session(session_id: str, body: UpdateSessionRequest, agent: AgentRuntime = Depends(get_agent)):
+    """更新指定会话的标题。
+
+    Args:
+        session_id: 会话唯一标识（URL 路径参数）
+        body: 更新请求体，包含新标题
+        agent: Agent 运行时实例（依赖注入）
+
+    Returns:
+        dict: 包含更新状态的确认信息
+
+    Raises:
+        HTTPException(404): 会话不存在
+    """
+    session = await agent.session_store.aget(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    session.title = body.title
+    await agent.session_store.asave(session)
+    return {"status": "updated", "session_id": session_id, "title": body.title}

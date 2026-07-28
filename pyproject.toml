@@ -48,6 +48,7 @@ dev = [
     "pytest-cov>=6.0",
     "ruff>=0.8",
     "mypy>=1.13",
+    "pyright>=1.1",
 ]
 
 browser = [
@@ -84,4 +85,13 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["tests", "test"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+include = ["src", "test"]
+ignore = ["frontend"]
+reportMissingImports = "warning"
+reportMissingTypeStubs = false
+reportCallIssue = "warning"

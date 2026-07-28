@@ -1,6 +1,20 @@
 import { create } from 'zustand'
 import type { ChatResult, ToolCall } from './api'
 
+export interface RoundInfo {
+  round: number
+  llmTextContent: string
+  llmRawResponse?: object
+  toolCalls: ToolCall[]
+}
+
+export interface ContextMessage {
+  index: number
+  role: string
+  content: string
+  toolCalls?: { tool_name: string; arguments: object }[]
+}
+
 export interface Message {
   id: string
   role: 'user' | 'assistant' | 'system'
@@ -9,6 +23,11 @@ export interface Message {
   timestamp: string
   messageId?: string
   images?: string[]
+  systemPrompt?: string
+  rounds?: RoundInfo[]
+  messagesContext?: ContextMessage[]
+  finalPromptType?: string
+  forcePrompt?: string
 }
 
 interface ChatState {
@@ -23,6 +42,7 @@ interface ChatState {
   setSessionId: (id: string) => void
   clearMessages: () => void
   updateLastAssistant: (content: string, toolCalls?: ToolCall[], messageId?: string) => void
+  updateAssistantMeta: (meta: Partial<Pick<Message, 'systemPrompt' | 'rounds' | 'messagesContext' | 'finalPromptType' | 'forcePrompt'>>) => void
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -43,10 +63,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (lastIdx >= 0 && messages[lastIdx].role === 'assistant') {
       messages[lastIdx] = {
         ...messages[lastIdx],
-        content: messages[lastIdx].content + content,
+        content: content || messages[lastIdx].content,
         toolCalls: (toolCalls && toolCalls.length > 0) ? toolCalls : messages[lastIdx].toolCalls,
         messageId: messageId || messages[lastIdx].messageId,
       }
+      set({ messages })
+    }
+  },
+
+  updateAssistantMeta: (meta: Partial<Pick<Message, 'systemPrompt' | 'rounds' | 'messagesContext' | 'finalPromptType' | 'forcePrompt'>>) => {
+    const messages = [...get().messages]
+    const lastIdx = messages.length - 1
+    if (lastIdx >= 0 && messages[lastIdx].role === 'assistant') {
+      messages[lastIdx] = { ...messages[lastIdx], ...meta }
       set({ messages })
     }
   },

@@ -182,6 +182,127 @@ class MCPServer:
         from src.mcp.server.transports.stdio import StdioServerTransport
         await self.serve(StdioServerTransport())
 
+    async def serve_http(self, port: int = 9000, host: str = "0.0.0.0") -> None:
+        """便捷方法：通过 HTTP+SSE 启动服务（网络模式）。
+
+        内部创建 HttpSseServerTransport 并启动 FastAPI + uvicorn 服务器，
+        监听端口接收 JSON-RPC 请求。
+
+        Args:
+            port: 监听端口，默认 9000
+            host: 绑定主机，默认 "0.0.0.0"
+        """
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse, StreamingResponse
+        import uvicorn
+
+        from src.mcp.server.transports.http_sse import HttpSseServerTransport
+        from src.mcp.protocol.jsonrpc import JSONRPCMessage
+
+        transport = HttpSseServerTransport(host=host, port=port)
+        app = FastAPI(title=f"{self.name}-http")
+
+        @app.post("/mcp")
+        async def handle_mcp(request: Request) -> JSONResponse:
+            """处理 MCP JSON-RPC 请求。"""
+            body = await request.json()
+            message = JSONRPCMessage.from_dict(body)
+            response = await transport.enqueue_request(message)
+            if response is None:
+                # 通知消息无需响应
+                return JSONResponse({"status": "accepted"})
+            return JSONResponse(response.to_dict())
+
+        @app.get("/sse")
+        async def handle_sse() -> StreamingResponse:
+            """SSE 端点：流式推送服务器通知。"""
+            import asyncio as _asyncio
+            queue: _asyncio.Queue[dict[str, Any]] = _asyncio.Queue()
+            transport._sse_queues.append(queue)
+
+            async def event_stream():
+                try:
+                    while True:
+                        try:
+                            data = await _asyncio.wait_for(queue.get(), timeout=15.0)
+                            yield f"data: {__import__('json').dumps(data, ensure_ascii=False)}\n\n"
+                        except _asyncio.TimeoutError:
+                            # 心跳保活
+                            yield ": heartbeat\n\n"
+                except Exception:
+                    pass
+                finally:
+                    if queue in transport._sse_queues:
+                        transport._sse_queues.remove(queue)
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        # 后台启动 server 核心处理循环
+        server_task = asyncio.create_task(self.serve(transport))
+
+        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        server = uvicorn.Server(config)
+
+        try:
+            await server.serve()
+        finally:
+            server_task.cancel()
+            try:
+                await server_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def serve_ws(self, port: int = 9001, host: str = "0.0.0.0") -> None:
+        """便捷方法：通过 WebSocket 启动服务（全双工模式）。
+
+        内部创建 WebSocketServerTransport 并启动 FastAPI + uvicorn 服务器，
+        监听 WebSocket 端口接收 JSON-RPC 消息。
+
+        Args:
+            port: 监听端口，默认 9001
+            host: 绑定主机，默认 "0.0.0.0"
+        """
+        from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+        import uvicorn
+
+        from src.mcp.server.transports.websocket import WebSocketServerTransport
+
+        transport = WebSocketServerTransport(host=host, port=port)
+        app = FastAPI(title=f"{self.name}-ws")
+
+        @app.websocket("/ws")
+        async def handle_ws(websocket: WebSocket) -> None:
+            """处理 WebSocket 连接。"""
+            await websocket.accept()
+            # 将活跃连接注入 transport，供 send_notification 使用
+            transport._ws = websocket
+
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    response = await transport.feed_message(raw)
+                    if response is not None:
+                        await websocket.send_json(response.to_dict())
+            except WebSocketDisconnect:
+                transport._ws = None
+            except Exception:
+                transport._ws = None
+
+        # 后台启动 server 核心处理循环
+        server_task = asyncio.create_task(self.serve(transport))
+
+        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        server = uvicorn.Server(config)
+
+        try:
+            await server.serve()
+        finally:
+            server_task.cancel()
+            try:
+                await server_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     async def _handle_request(self, request: JSONRPCRequest) -> JSONRPCResponse:
         """将传入的 JSON-RPC 请求路由到正确的处理器。
 

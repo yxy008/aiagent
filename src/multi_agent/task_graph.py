@@ -133,10 +133,12 @@ class TaskGraphEngine:
         shared_context: dict[str, Any] = {}  # 跨任务共享的上下文数据（预留扩展）
 
         logger.info("task_graph.executing", goal=graph.goal, levels=len(levels), tasks=len(graph.tasks))
+        print(f"[TRACE][task_graph] DAG执行开始 | 目标={graph.goal[:60]} | 层级数={len(levels)} | 任务数={len(graph.tasks)}")
 
         # --- 阶段 3：逐层执行 ---
         for level_idx, level in enumerate(levels):
             logger.info("task_graph.level_start", level=level_idx, tasks=[t.id for t in level])
+            print(f"[TRACE][task_graph] --- Level {level_idx} 开始 | 任务={[t.id for t in level]} (并行执行) ---")
 
             # --- 步骤 3a：为当前层的每个任务构建输入上下文 ---
             # 从已完成任务的 results 中提取依赖任务的输出，注入到 input_context
@@ -165,6 +167,7 @@ class TaskGraphEngine:
             # --- 步骤 3c：并行执行本层所有任务 ---
             if level_tasks:
                 # asyncio.gather 并行启动所有任务，return_exceptions=True 确保单个失败不影响其他
+                print(f"[TRACE][task_graph] Level {level_idx} asyncio.gather 启动 {len(level_tasks)} 个任务...")
                 level_results = await asyncio.gather(*level_tasks, return_exceptions=True)
                 for i, result in enumerate(level_results):
                     if isinstance(result, Exception):

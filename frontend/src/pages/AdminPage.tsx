@@ -12,8 +12,9 @@ import {
   DeleteOutlined,
   ApiOutlined,
   ExportOutlined,
+  EditOutlined,
 } from '@ant-design/icons'
-import { getAdminHealth, getFeedbackStats, getToolConfig, updateToolConfig, getAdminConfig, getMCPServers, addMCPServer, deleteMCPServer, connectMCPServer, disconnectMCPServer, getMCPServerTools, toggleMCPTool, exportPreferences } from '../utils/api'
+import { getAdminHealth, getFeedbackStats, getToolConfig, updateToolConfig, getAdminConfig, getMCPServers, addMCPServer, updateMCPServer, deleteMCPServer, connectMCPServer, disconnectMCPServer, getMCPServerTools, toggleMCPTool, exportPreferences } from '../utils/api'
 import type { ToolConfigItem, MCPServer, MCPTool } from '../utils/api'
 
 const { Text, Title } = Typography
@@ -42,6 +43,7 @@ export default function AdminPage() {
   const [loading, setLoading] = useState(true)
   const [toggling, setToggling] = useState<string | null>(null)
   const [mcpModalOpen, setMcpModalOpen] = useState(false)
+  const [mcpEditingId, setMcpEditingId] = useState<string | null>(null)
   const [mcpConnecting, setMcpConnecting] = useState<string | null>(null)
   const [mcpForm] = Form.useForm()
 
@@ -86,15 +88,28 @@ export default function AdminPage() {
 
   const handleAddMCPServer = async (values: any) => {
     try {
-      await addMCPServer({
+      const transport = values.transport || 'stdio'
+      const config: any = {
         name: values.name,
-        transport: values.transport || 'stdio',
+        transport,
         command: values.command || '',
-        args: values.args ? values.args.split(' ').filter(Boolean) : [],
+        args: values.args ? values.args.split('\n').map((s: string) => s.trim()).filter(Boolean) : [],
         namespace: values.namespace || '',
         enabled: true,
         description: values.description || '',
-      })
+      }
+      // 根据传输方式添加对应字段
+      if (transport === 'http_sse' || transport === 'websocket') {
+        config.url = values.url || ''
+      } else {
+        config.env = values.env ? Object.fromEntries(
+          values.env.split('\n').filter(Boolean).map((line: string) => {
+            const idx = line.indexOf('=')
+            return [line.slice(0, idx), line.slice(idx + 1)]
+          })
+        ) : {}
+      }
+      await addMCPServer(config)
       message.success('MCP 服务器添加成功')
       setMcpModalOpen(false)
       mcpForm.resetFields()
@@ -102,6 +117,55 @@ export default function AdminPage() {
       setMcpServers(mcpData?.servers ?? [])
     } catch (e: any) {
       message.error(e?.response?.data?.detail || '添加失败')
+    }
+  }
+
+  const handleEditMCPServer = (record: MCPServer) => {
+    setMcpEditingId(record.server_id)
+    mcpForm.setFieldsValue({
+      name: record.name,
+      transport: record.transport,
+      command: record.command,
+      args: record.args?.join('\n') || '',
+      url: record.url || '',
+      env: record.env ? Object.entries(record.env).map(([k, v]) => `${k}=${v}`).join('\n') : '',
+      namespace: record.namespace,
+      description: record.description,
+    })
+    setMcpModalOpen(true)
+  }
+
+  const handleUpdateMCPServer = async (values: any) => {
+    if (!mcpEditingId) return
+    try {
+      const transport = values.transport || 'stdio'
+      const updates: any = {
+        name: values.name,
+        transport,
+        command: values.command || '',
+        args: values.args ? values.args.split('\n').map((s: string) => s.trim()).filter(Boolean) : [],
+        namespace: values.namespace || '',
+        description: values.description || '',
+      }
+      if (transport === 'http_sse' || transport === 'websocket') {
+        updates.url = values.url || ''
+      } else {
+        updates.env = values.env ? Object.fromEntries(
+          values.env.split('\n').filter(Boolean).map((line: string) => {
+            const idx = line.indexOf('=')
+            return [line.slice(0, idx), line.slice(idx + 1)]
+          })
+        ) : {}
+      }
+      await updateMCPServer(mcpEditingId, updates)
+      message.success('MCP 服务器更新成功')
+      setMcpModalOpen(false)
+      setMcpEditingId(null)
+      mcpForm.resetFields()
+      const mcpData = await getMCPServers().catch(() => ({ servers: [] }))
+      setMcpServers(mcpData?.servers ?? [])
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '更新失败')
     }
   }
 
@@ -400,6 +464,11 @@ export default function AdminPage() {
                             连接
                           </Button>
                         )}
+                        <Button
+                          size="small"
+                          icon={<EditOutlined />}
+                          onClick={() => handleEditMCPServer(record)}
+                        />
                         <Popconfirm
                           title="确定删除此 MCP 服务器？"
                           onConfirm={() => handleDeleteMCP(record.server_id)}
@@ -527,25 +596,43 @@ export default function AdminPage() {
       </Row>
 
       <Modal
-        title="添加 MCP 服务器"
+        title={mcpEditingId ? '编辑 MCP 服务器' : '添加 MCP 服务器'}
         open={mcpModalOpen}
-        onCancel={() => { setMcpModalOpen(false); mcpForm.resetFields() }}
+        onCancel={() => { setMcpModalOpen(false); setMcpEditingId(null); mcpForm.resetFields() }}
         onOk={() => mcpForm.submit()}
       >
-        <Form form={mcpForm} layout="vertical" onFinish={handleAddMCPServer}>
+        <Form form={mcpForm} layout="vertical" onFinish={mcpEditingId ? handleUpdateMCPServer : handleAddMCPServer}>
           <Form.Item name="name" label="服务器名称" rules={[{ required: true, message: '请输入名称' }]}>
             <Input placeholder="如: RAG 知识库" />
           </Form.Item>
           <Form.Item name="transport" label="传输方式" initialValue="stdio">
             <Select options={[
               { label: 'Stdio (子进程)', value: 'stdio' },
+              { label: 'HTTP+SSE (远程)', value: 'http_sse' },
+              { label: 'WebSocket (远程)', value: 'websocket' },
             ]} />
           </Form.Item>
-          <Form.Item name="command" label="可执行文件路径" rules={[{ required: true, message: '请输入命令' }]}>
-            <Input placeholder="如: python" />
-          </Form.Item>
-          <Form.Item name="args" label="命令行参数（空格分隔）">
-            <Input placeholder="如: path/to/mcp_server.py" />
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.transport !== cur.transport}>
+            {({ getFieldValue }) => {
+              const transport = getFieldValue('transport') || 'stdio'
+              return transport === 'stdio' ? (
+                <>
+                  <Form.Item name="command" label="可执行文件路径" rules={[{ required: true, message: '请输入命令' }]}>
+                    <Input placeholder="如: python 或 d:/path/to/python.exe" />
+                  </Form.Item>
+                  <Form.Item name="args" label="命令行参数（每行一个）">
+                    <Input.TextArea rows={2} placeholder="如:&#10;d:/path/to/mcp_server.py&#10;--verbose" />
+                  </Form.Item>
+                  <Form.Item name="env" label="环境变量（每行一个 KEY=VALUE）">
+                    <Input.TextArea rows={2} placeholder="如: REST_API_BASE_URL=http://localhost:8001" />
+                  </Form.Item>
+                </>
+              ) : (
+                <Form.Item name="url" label="服务器 URL" rules={[{ required: true, message: '请输入 URL' }]}>
+                  <Input placeholder={transport === 'http_sse' ? '如: http://localhost:9000' : '如: ws://localhost:9001/ws'} />
+                </Form.Item>
+              )
+            }}
           </Form.Item>
           <Form.Item name="namespace" label="命名空间前缀" rules={[{ required: true, message: '请输入命名空间' }]}>
             <Input placeholder="如: rag (注册后工具名为 rag_xxx)" />

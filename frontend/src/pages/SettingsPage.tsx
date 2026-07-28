@@ -175,7 +175,7 @@ export default function SettingsPage() {
                   <Space>
                     <Text>{srv.name}</Text>
                     <Tag>{srv.transport}</Tag>
-                    <Badge status={srv.status === 'connected' ? 'green' : srv.status === 'error' ? 'red' : 'default'} />
+                    <Badge status={srv.status === 'connected' ? 'success' : srv.status === 'error' ? 'error' : 'default'} />
                     <Text type="secondary" style={{ fontSize: 12 }}>
                       {srv.status === 'connected' ? '已连接' : srv.status === 'error' ? '连接失败' : '未连接'}
                     </Text>

@@ -96,6 +96,7 @@ class ReActLoop:
         )
 
         logger.info("react_loop.start", session_id=session.session_id)  # 记录循环启动日志
+        print(f"[TRACE][react_loop] === ReAct循环启动 === | 用户消息={user_message[:80]}")
 
         # === 主推理循环 ===
         while True:
@@ -112,6 +113,7 @@ class ReActLoop:
 
             # ========== THINK（思考阶段） ==========
             logger.debug("react_loop.think", iteration=state.iteration_count)  # 记录思考阶段开始
+            print(f"[TRACE][react_loop] --- 第{state.iteration_count+1}轮 THINK ---")
             try:
                 response = await self.llm.chat(messages, tools=tool_defs)  # 调用 LLM 获取思考结果
             except Exception as e:
@@ -132,15 +134,55 @@ class ReActLoop:
                 break  # 退出主循环
 
             # 累加本轮 LLM 调用的 token 消耗到会话指标中
+            input_tokens = response.usage.get("input_tokens", 0)
+            output_tokens = response.usage.get("output_tokens", 0)
             session.add_metrics(
-                input_tokens=response.usage.get("input_tokens", 0),   # 输入 token 数
-                output_tokens=response.usage.get("output_tokens", 0), # 输出 token 数
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             )
+
+            # 同步 token 消耗到全局费用追踪器
+            try:
+                from src.observability.cost_tracker import get_cost_tracker
+                tracker = get_cost_tracker()
+                tracker.add_usage(
+                    session_id=session.session_id,
+                    model=self.llm.model if hasattr(self.llm, "model") else "",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+            except Exception:
+                pass  # 费用追踪失败不影响主流程
             state.iteration_count += 1  # 迭代计数递增
+
+            # 记录每轮 LLM 推理文本和原始响应
+            if response.content:
+                state.round_llm_contents[state.iteration_count] = response.content
+            state.round_llm_raw_responses[state.iteration_count] = {
+                "content": response.content or "",
+                "has_tool_calls": response.has_tool_calls,
+                "finish_reason": response.finish_reason,
+            }
 
             # ========== DECIDE（决策阶段）：判断是工具调用还是最终回答 ==========
             if response.is_final_answer:
+                print(f"[TRACE][react_loop] DECIDE -> 最终回答 | 迭代={state.iteration_count} | 回答长度={len(response.content or '')}")
                 if response.content and response.content.strip():
+                    # 检测 LLM 是否在文本中说要使用工具但实际没调用（gpt-4o-mini 常见问题）
+                    content_lower = response.content.lower()
+                    tool_mention_patterns = ["使用", "调用", "工具", "tool", "查询", "搜索", "执行"]
+                    if (not state.tool_call_history  # 还没有任何工具调用
+                        and state.empty_response_retries < 2  # 重试次数未超限
+                        and any(p in content_lower for p in tool_mention_patterns)  # 文本中提到工具
+                        and len(response.content) > 50):  # 文本较长，说明是思考过程而非简短回答
+                        state.empty_response_retries += 1
+                        logger.warning("react_loop.text_only_tool_mention", iteration=state.iteration_count)
+                        messages.append({
+                            "role": "user",
+                            "content": "你在文本中提到了要使用工具，但没有实际调用。请直接通过 tool_calls 调用需要的工具，而不是在文本中描述。如果你有足够信息回答，请直接给出最终回答。",
+                        })
+                        continue
+
                     logger.info("react_loop.final_answer", iteration=state.iteration_count)
                     state.is_complete = True
                     state.final_response = response.content
@@ -177,6 +219,7 @@ class ReActLoop:
                 iteration=state.iteration_count,
                 tools=[tc.name for tc in response.tool_calls],  # 记录本轮调用的工具名称列表
             )
+            print(f"[TRACE][react_loop] DECIDE -> 工具调用 | 迭代={state.iteration_count} | 工具={[tc.name for tc in response.tool_calls]}")
 
             # 将助手的工具调用请求记录到消息列表中（供 LLM 在后续迭代中识别上下文）
             assistant_content = response.content  # LLM 可能在调用工具的同时附带文字说明
@@ -192,8 +235,10 @@ class ReActLoop:
 
             # 执行工具调用（尽可能并行执行以提升效率）
             results = await self._execute_tools(response.tool_calls, state)
+            print(f"[TRACE][react_loop] ACT 工具执行完成 | 工具数={len(results)} | 结果状态={[r.get('status','?') for r in results]}")
 
             # ========== OBSERVE（观察阶段）：将工具结果反馈给 LLM ==========
+            print(f"[TRACE][react_loop] OBSERVE 将工具结果反馈给LLM | 工具数={len(response.tool_calls)}")
             for tc, result in zip(response.tool_calls, results):
                 # 对每个工具结果进行格式化处理
                 observation = self.context.format_observation(
@@ -230,16 +275,24 @@ class ReActLoop:
                     }
                     for h in state.tool_call_history
                 ]
+            # 构建推理过程数据，持久化到会话历史
+            rounds_data = state.build_rounds() if state.tool_call_history else None
             session.add_message(Message(
                 role="assistant",
                 content=state.final_response,
                 tool_calls=tool_calls_data,
+                rounds=rounds_data,
+                system_prompt=system_prompt,
             ))
 
         # 组装返回结果字典
+        final_prompt_type = "模型自主判断信息已足够，直接生成回答"
+        if not state.is_complete:
+            final_prompt_type = "达到最大搜索轮数，系统追加提示词强制生成回答"
+
         return {
             "response": state.final_response or "Agent was unable to produce a response.",
-            "iterations": state.iteration_count,  # 本次推理的迭代次数
+            "iterations": state.iteration_count,
             "tool_calls": [
                 {
                     "tool": h["tool_name"],
@@ -251,8 +304,12 @@ class ReActLoop:
                 }
                 for h in state.tool_call_history
             ],
-            "errors": state.errors,  # 执行过程中收集到的错误列表
-            "tokens": session.metrics,  # 会话累积的 token 统计
+            "errors": state.errors,
+            "tokens": session.metrics,
+            "system_prompt": system_prompt,
+            "rounds": state.build_rounds(),
+            "messages_context": state.build_messages_context(),
+            "final_prompt_type": final_prompt_type,
         }
 
     async def _execute_tools(

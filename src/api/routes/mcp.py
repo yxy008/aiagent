@@ -28,11 +28,11 @@ async def get_agent(request: Request) -> AgentRuntime:
 class MCPServerCreateRequest(BaseModel):
     """MCP 服务器创建请求。"""
     name: str = Field(..., description="服务器显示名称")
-    transport: str = Field("stdio", description="传输方式: stdio")
+    transport: str = Field("stdio", description="传输方式: stdio / http_sse / websocket")
     command: str = Field("", description="stdio 模式可执行文件路径")
     args: list[str] = Field(default_factory=list, description="stdio 模式命令行参数")
     env: dict[str, str] = Field(default_factory=dict, description="stdio 模式环境变量")
-    url: str = Field("", description="http_sse/websocket 模式服务器 URL")
+    url: str = Field("", description="http_sse/websocket 模式服务器 URL（如 http://localhost:9000 或 ws://localhost:9001/ws）")
     namespace: str = Field("", description="工具命名空间前缀")
     enabled: bool = Field(True, description="是否启用")
     auto_reconnect: bool = Field(True, description="是否自动重连")
@@ -91,6 +91,14 @@ async def add_mcp_server(
     manager = agent.mcp_manager
     if not manager:
         raise HTTPException(status_code=501, detail="MCP 管理器未初始化")
+
+    # 校验传输方式参数完整性
+    if body.transport == "stdio" and not body.command:
+        raise HTTPException(status_code=400, detail="stdio 传输方式必须提供 command 字段")
+    if body.transport in ("http_sse", "websocket") and not body.url:
+        raise HTTPException(status_code=400, detail=f"{body.transport} 传输方式必须提供 url 字段")
+    if body.transport not in ("stdio", "http_sse", "websocket"):
+        raise HTTPException(status_code=400, detail=f"不支持的传输方式: {body.transport}，可选: stdio / http_sse / websocket")
 
     config = body.model_dump()
     server_id = manager.add_server(config)

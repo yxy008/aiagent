@@ -18,6 +18,8 @@ import structlog
 
 from src.mcp.client.client import MCPClient
 from src.mcp.client.transports.stdio import StdioClientTransport
+from src.mcp.client.transports.http_sse import HttpSseClientTransport
+from src.mcp.client.transports.websocket import WebSocketClientTransport
 from src.mcp.integration.tool_bridge import register_mcp_tools
 
 logger = structlog.get_logger(__name__)
@@ -233,16 +235,18 @@ class MCPServerManager:
                 "error": None,
             }
         except Exception as e:
+            error_msg = str(e) or repr(e) or type(e).__name__
             logger.error(
                 "mcp_manager.connect_failed",
                 server_id=server_id,
-                error=str(e),
+                error=error_msg,
+                exc_info=True,
             )
             return {
                 "server_id": server_id,
                 "status": "error",
                 "tools": [],
-                "error": str(e),
+                "error": error_msg,
             }
 
     async def disconnect_server(self, server_id: str) -> dict[str, Any]:
@@ -347,14 +351,22 @@ class MCPServerManager:
                 except Exception:
                     pass
 
-    def _create_transport(self, server: dict[str, Any]) -> StdioClientTransport:
+    def _create_transport(self, server: dict[str, Any]) -> StdioClientTransport | HttpSseClientTransport | WebSocketClientTransport:
         """根据服务器配置创建传输层。
+
+        支持三种传输方式：
+        - stdio: 本地子进程模式，通过 stdin/stdout 通信
+        - http_sse: 网络模式，通过 HTTP POST + SSE 通信
+        - websocket: 全双工模式，通过 WebSocket 通信
 
         参数:
             server: 服务器配置字典
 
         返回:
             传输层实例
+
+        异常:
+            ValueError: 不支持的传输方式
         """
         transport_type = server.get("transport", "stdio")
         if transport_type == "stdio":
@@ -363,6 +375,16 @@ class MCPServerManager:
                 args=server.get("args", []),
                 env=server.get("env"),
             )
+        elif transport_type == "http_sse":
+            url = server.get("url", "")
+            if not url:
+                raise ValueError("http_sse 传输方式必须提供 url 字段")
+            return HttpSseClientTransport(base_url=url)
+        elif transport_type == "websocket":
+            url = server.get("url", "")
+            if not url:
+                raise ValueError("websocket 传输方式必须提供 url 字段")
+            return WebSocketClientTransport(url=url)
         raise ValueError(f"暂不支持的传输方式: {transport_type}")
 
     def save_config(self) -> None:

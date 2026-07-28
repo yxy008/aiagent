@@ -1,0 +1,22 @@
+{
+  "servers": [
+    {
+      "server_id": "srv_635529ab",
+      "name": "OrderService SOAP Wrapper",
+      "transport": "stdio",
+      "command": "d:/aiagent/small skill/LegacyBridge/test/generated_output/.venv/Scripts/python.exe",
+      "args": [
+        "d:/aiagent/small skill/LegacyBridge/test/generated_output/agent/mcp_server.py"
+      ],
+      "env": {
+        "REST_API_BASE_URL": "http://localhost:8000"
+      },
+      "url": "",
+      "namespace": "order",
+      "enabled": true,
+      "auto_reconnect": true,
+      "max_reconnect_attempts": 5,
+      "description": ""
+    }
+  ]
+}

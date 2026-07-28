@@ -50,6 +50,7 @@ async def lifespan(app: FastAPI):
     setup_logging()
     # 创建 Agent 运行时实例并挂载到 app.state 上，供各路由通过依赖注入使用
     app.state.agent = AgentRuntime()
+    print(f"[TRACE][app] FastAPI lifespan 启动完成 | AgentRuntime 已创建")
 
     # 如果配置中启用了 SSO 认证，则初始化认证处理器
     # 动态导入避免在不需要认证时加载多余模块

@@ -320,6 +320,50 @@ class SessionStore:
         except Exception:
             return []
 
+    async def acreate(self, user_id: str | None = None) -> SessionState:
+        """异步创建新会话并持久化。
+
+        直接 await 后端异步方法，适用于异步上下文。
+
+        参数:
+            user_id: 关联的用户 ID，可选
+
+        返回:
+            新创建的 SessionState 实例。
+        """
+        session = SessionState(user_id=user_id)
+        backend = _get_backend()
+        await backend.set(session.session_id, session.to_dict())
+        return session
+
+    async def aget_or_create(self, session_id: str | None) -> SessionState:
+        """异步获取现有会话，如果不存在则创建新会话。
+
+        直接 await 后端异步方法，适用于异步上下文。
+
+        参数:
+            session_id: 会话 ID，如果为 None 则直接创建新会话
+
+        返回:
+            已存在的 SessionState 或新创建的 SessionState。
+        """
+        if session_id:
+            session = await self.aget(session_id)
+            if session:
+                return session
+        return await self.acreate()
+
+    async def asave(self, session: SessionState) -> None:
+        """异步保存会话。
+
+        直接 await 后端异步方法，适用于异步上下文。
+
+        参数:
+            session: 要持久化的 SessionState 实例。
+        """
+        backend = _get_backend()
+        await backend.set(session.session_id, session.to_dict())
+
     async def aget(self, session_id: str) -> SessionState | None:
         """异步获取会话。
 
@@ -390,5 +434,7 @@ def _dict_to_session(data: dict[str, Any]) -> SessionState:
             tool_call_id=msg_data.get("tool_call_id"),
             message_id=msg_data.get("message_id"),
             timestamp=msg_data.get("timestamp", ""),
+            rounds=msg_data.get("rounds"),
+            system_prompt=msg_data.get("system_prompt"),
         ))
     return session

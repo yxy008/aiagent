@@ -68,6 +68,7 @@ async def chat(
         )
 
     try:
+        print(f"[TRACE][api] POST /agent/chat | 消息={body.message[:80]} | session_id={body.session_id}")
         if body.history:
             result = await agent.chat_with_history(body.message, body.history)
         else:
@@ -77,12 +78,16 @@ async def chat(
 
     return ChatResponse(
         message_id=result.get("message_id", ""),
-        session_id=result["session_id"],  # 会话 ID
-        response=result["response"],  # Agent 最终回复文本
-        iterations=result["iterations"],  # ReAct 循环迭代次数
-        tool_calls=result.get("tool_calls", []),  # 工具调用记录
-        tokens=result.get("tokens", {}),  # Token 消耗统计
-        errors=result.get("errors", []),  # 错误信息列表
+        session_id=result["session_id"],
+        response=result["response"],
+        iterations=result["iterations"],
+        tool_calls=result.get("tool_calls", []),
+        tokens=result.get("tokens", {}),
+        errors=result.get("errors", []),
+        system_prompt=result.get("system_prompt"),
+        rounds=result.get("rounds"),
+        messages_context=result.get("messages_context"),
+        final_prompt_type=result.get("final_prompt_type"),
     )
 
 
